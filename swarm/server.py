@@ -3,10 +3,12 @@
 
 Wraps the Sculta headless 3D modeling engine (GPL-3.0, invoked strictly as
 a subprocess through its CLI) in a network MCP service for David's agent
-swarm, and adds the two capabilities the engine does not have on its own:
-multi-angle visual snapshot rendering as MCP image content, and a
-print-slicing tool that runs OrcaSlicer (x86-64, under qemu-user emulation
-on this aarch64 host) with David's recovered Ender-3 S1 Pro profiles.
+swarm, and adds the capabilities the engine does not have on its own:
+multi-angle visual snapshot rendering as MCP image content, a print-slicing
+tool that runs OrcaSlicer (x86-64, under qemu-user emulation on this
+aarch64 host) with David's recovered Ender-3 S1 Pro profiles, and a
+mesh-section tool that cuts stored parts with section planes and emits
+true-scale SVG outline drawings generated from the real geometry.
 
 Transport: MCP Streamable HTTP (JSON response mode), bound to the swarm-core
 tailnet address only. No authentication: the Tailscale tailnet is the trust
@@ -18,6 +20,7 @@ State on disk (under SCULTA_HOME, default ~/sculta-service):
   exports/<name>.<fmt>  exported meshes (stl/glb/obj/3mf/step)
   renders/<name>_<view>.png
   gcode/<name>/         OrcaSlicer output
+  sections/<name>_sections_<axis>.svg   section outline drawings (mm)
 
 Python 3 standard library only. No pip dependencies.
 """
@@ -28,11 +31,13 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -49,7 +54,8 @@ PARTS_DIR = HOME / "parts"
 EXPORTS_DIR = HOME / "exports"
 RENDERS_DIR = HOME / "renders"
 GCODE_DIR = HOME / "gcode"
-for d in (PARTS_DIR, EXPORTS_DIR, RENDERS_DIR, GCODE_DIR):
+SECTIONS_DIR = HOME / "sections"
+for d in (PARTS_DIR, EXPORTS_DIR, RENDERS_DIR, GCODE_DIR, SECTIONS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -258,6 +264,292 @@ def tool_export_mesh(args: dict):
         f"Exported part '{name}' to {out_file} ({out_file.stat().st_size} bytes, format {fmt}). "
         "The exported solid is the last part assigned in the stored script. "
         "For 3D printing use format 'stl' and then slice_for_print.")], False
+
+
+# --------------------------------------------------------------------------
+# Mesh sectioning (pure stdlib). Drawings are generated from sections of
+# the actual mesh — never hand-drawn — so a drawing cannot diverge from
+# the model. (House rule since 2026-12-13, when a hand-placed SVG arc
+# with an inverted sweep flag shipped a wrong bend radius on a blueprint
+# whose STL was correct.)
+# --------------------------------------------------------------------------
+SECTION_AXES = {"x": 0, "y": 1, "z": 2}
+# 2D projection per section axis: the two remaining axes, in order. The
+# second one is drawn pointing UP in the SVG.
+SECTION_PLANES = {0: ("y", "z"), 1: ("x", "z"), 2: ("x", "y")}
+SECTION_COLORS = ("#16324f", "#b3541e", "#2e7d32", "#6a3fa0", "#8c2f0f", "#005f73")
+FACE_NUDGE_MM = 0.01  # sections at fraction 0/1 are cut this far inside the face
+
+
+def _load_stl_triangles(path: Path):
+    """Parse an STL file (binary or ASCII) with the standard library only.
+    Returns (triangles, bbox_min, bbox_max); triangles are tuples of three
+    (x, y, z) float tuples, in the file's units (mm for this service)."""
+    data = path.read_bytes()
+    tris = []
+    if len(data) >= 84:
+        (count,) = struct.unpack_from("<I", data, 80)
+        if count > 0 and 84 + 50 * count == len(data):
+            for i in range(count):
+                v = struct.unpack_from("<12f", data, 84 + 50 * i)
+                tris.append((v[3:6], v[6:9], v[9:12]))
+    if not tris:
+        verts = []
+        for m in re.finditer(
+                r"vertex\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)",
+                data.decode("utf-8", "replace")):
+            verts.append((float(m.group(1)), float(m.group(2)), float(m.group(3))))
+        for i in range(0, len(verts) - 2, 3):
+            tris.append((verts[i], verts[i + 1], verts[i + 2]))
+    if not tris:
+        raise ValueError(f"no triangles parsed from {path}")
+    lo = [min(t[v][a] for t in tris for v in range(3)) for a in range(3)]
+    hi = [max(t[v][a] for t in tris for v in range(3)) for a in range(3)]
+    return tris, lo, hi
+
+
+def _section_loops(tris, axis: int, pos: float):
+    """Cut the mesh with the plane coord[axis] == pos and chain the
+    intersection segments into outline loops. Returns a list of
+    (points, closed) pairs; points is a list of (u, v) points in mm (see
+    SECTION_PLANES for the axis mapping) without a repeated closing
+    point, and closed says whether the chain returned to its start
+    point. Note: at a point where the section boundary touches itself,
+    the greedy chain may take either branch — the drawn segments are
+    the true boundary either way; only the loop decomposition differs."""
+    # A plane resting exactly on vertices makes edge tests degenerate;
+    # shift by a micron until no vertex is on the plane (max shift 5 um,
+    # geometrically irrelevant at drawing scale).
+    for _ in range(6):
+        if all(abs(t[v][axis] - pos) > 1e-9 for t in tris for v in range(3)):
+            break
+        pos += 1e-6
+    segments = []
+    for tri in tris:
+        pts = []
+        for a in range(3):
+            p, q = tri[a], tri[(a + 1) % 3]
+            dp, dq = p[axis] - pos, q[axis] - pos
+            if (dp < 0) != (dq < 0):
+                t = dp / (dp - dq)
+                pts.append(tuple(p[k] + t * (q[k] - p[k]) for k in range(3)))
+        if len(pts) == 2 and pts[0] != pts[1]:
+            segments.append((pts[0], pts[1]))
+
+    def key(p):
+        return (round(p[0], 4), round(p[1], 4), round(p[2], 4))
+
+    adj = defaultdict(list)
+    for si, (p, q) in enumerate(segments):
+        adj[key(p)].append((si, q))
+        adj[key(q)].append((si, p))
+    used = [False] * len(segments)
+    others = [i for i in (0, 1, 2) if i != axis]
+    loops = []
+    for si, (p, q) in enumerate(segments):
+        if used[si]:
+            continue
+        used[si] = True
+        chain = [p, q]
+        for at_head in (False, True):
+            while True:
+                cur = chain[0] if at_head else chain[-1]
+                nxt = None
+                for sj, other in adj[key(cur)]:
+                    if not used[sj]:
+                        nxt = (sj, other)
+                        break
+                if nxt is None:
+                    break
+                used[nxt[0]] = True
+                if at_head:
+                    chain.insert(0, nxt[1])
+                else:
+                    chain.append(nxt[1])
+        closed = key(chain[0]) == key(chain[-1])
+        loop = []
+        for pt in chain:
+            uv = (pt[others[0]], pt[others[1]])
+            if not loop or uv != loop[-1]:
+                loop.append(uv)
+        if len(loop) > 1 and loop[0] == loop[-1]:
+            loop.pop()
+        if len(loop) >= 3:
+            # Drop degenerate micro-loops: where the plane grazes a mesh
+            # vertex, the crossing fan can chain into a zero-area loop a
+            # few microns across. Real section outlines are orders of
+            # magnitude larger; 1e-6 mm^2 is far below any real feature.
+            area = 0.0
+            for i in range(len(loop)):
+                (x0, y0), (x1, y1) = loop[i], loop[(i + 1) % len(loop)]
+                area += x0 * y1 - x1 * y0
+            if abs(area) / 2.0 >= 1e-6:
+                loops.append((loop, closed))
+    return loops
+
+
+def _sections_svg(label, axis_name, sections):
+    """Build the overlay SVG. `sections` is a list of dicts with keys
+    label, pos_mm, loops. Units: 1 SVG user unit = 1 mm; width/height are
+    set in mm, so the drawing is true-scale. The second projected axis
+    points up (SVG y is flipped)."""
+    all_pts = [pt for s in sections for loop, _c in s["loops"] for pt in loop]
+    umin = min(p[0] for p in all_pts)
+    umax = max(p[0] for p in all_pts)
+    vmin = min(p[1] for p in all_pts)
+    vmax = max(p[1] for p in all_pts)
+    margin = 5.0
+    legend_h = 6.0 * len(sections) + 4.0
+    width = (umax - umin) + 2 * margin
+    # Keep the longest legend line inside the canvas (legend text starts
+    # at margin + 18 mm and runs ~1.9 mm per character at font-size 3.6).
+    legend_texts = [f'{s["label"]}: {axis_name} = {s["pos_mm"]:.3f} mm' for s in sections]
+    if legend_texts:
+        width = max(width, margin + 18.0 + 1.9 * max(len(t) for t in legend_texts))
+    height = (vmax - vmin) + 2 * margin + legend_h
+    u_name, v_name = SECTION_PLANES[SECTION_AXES[axis_name]]
+
+    def sx(u):
+        return u - umin + margin
+
+    def sy(v):
+        return legend_h + margin + (vmax - v)
+
+    out = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width:.2f}mm" '
+        f'height="{height:.2f}mm" viewBox="0 0 {width:.2f} {height:.2f}">',
+        f"<title>Sections of {label} perpendicular to the {axis_name} axis. "
+        f"Units: millimetres, true scale (1 SVG unit = 1 mm). Horizontal axis: "
+        f"{u_name} (mm, increasing right). Vertical axis: {v_name} (mm, increasing "
+        f"up). Outlines are sectioned from the actual mesh, not drawn from the "
+        f"modeling script.</title>",
+        f'<rect x="0" y="0" width="{width:.2f}" height="{height:.2f}" fill="#ffffff"/>',
+    ]
+    for i, s in enumerate(sections):
+        color = SECTION_COLORS[i % len(SECTION_COLORS)]
+        y = 5.0 + 6.0 * i
+        out.append(
+            f'<line x1="{margin:.1f}" y1="{y - 1.2:.1f}" x2="{margin + 8:.1f}" '
+            f'y2="{y - 1.2:.1f}" stroke="{color}" stroke-width="0.6"/>')
+        out.append(
+            f'<text x="{margin + 10:.1f}" y="{y:.1f}" font-family="sans-serif" '
+            f'font-size="3.6" fill="{color}">{s["label"]}: {axis_name} = '
+            f'{s["pos_mm"]:.3f} mm</text>')
+    for i, s in enumerate(sections):
+        color = SECTION_COLORS[i % len(SECTION_COLORS)]
+        out.append(f'<g fill="none" stroke="{color}" stroke-width="0.25">')
+        for loop, closed in s["loops"]:
+            d = "M " + " L ".join(f"{sx(u):.3f} {sy(v):.3f}" for u, v in loop)
+            if closed:
+                d += " Z"
+            out.append(f'<path d="{d}"/>')
+        out.append("</g>")
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
+def tool_section_svg(args: dict):
+    name = args.get("name", "") or ""
+    stl_arg = args.get("stl_path", "") or ""
+    if stl_arg:
+        stl = Path(stl_arg)
+        if stl.suffix.lower() != ".stl" or not stl.exists():
+            return [text_block(f"ERROR: stl_path '{stl_arg}' is not an existing .stl file.")], True
+        if HOME.resolve() not in stl.resolve().parents:
+            return [text_block(f"ERROR: stl_path must be under the service home ({HOME}); "
+                               f"'{stl_arg}' is not.")], True
+        label = stl.stem
+    elif name:
+        if not NAME_RE.match(name):
+            return [text_block("ERROR: invalid part name.")], True
+        script_path, _ = part_paths(name)
+        if not script_path.exists():
+            return [text_block(f"ERROR: no stored part named '{name}'. Model it first with "
+                               "model_part (list_parts shows what is stored).")], True
+        stl = EXPORTS_DIR / f"{name}.stl"
+        with _lock:
+            rc, obs, out, err = sculta_eval(script_path, ["--out", str(stl)], timeout=120)
+        if rc != 0 or not stl.exists():
+            return [text_block(f"ERROR: STL export for sectioning failed (exit {rc}). "
+                               f"{(err or out).strip()[:1200]}")], True
+        label = name
+    else:
+        return [text_block("ERROR: provide `name` (a stored part) or `stl_path` "
+                           "(an .stl file under the service home).")], True
+
+    axis_name = (args.get("axis") or "x").lower()
+    if axis_name not in SECTION_AXES:
+        return [text_block("ERROR: `axis` must be 'x', 'y' or 'z'.")], True
+    axis = SECTION_AXES[axis_name]
+    try:
+        tris, lo, hi = _load_stl_triangles(stl)
+    except Exception as exc:
+        return [text_block(f"ERROR: could not parse STL {stl}: {exc}")], True
+    span = hi[axis] - lo[axis]
+    if span <= 0:
+        return [text_block(f"ERROR: part has zero extent along the {axis_name} axis.")], True
+
+    # Resolve requested positions to (legend label, plane mm, result label).
+    requested = []
+    offsets = args.get("offsets_mm")
+    if offsets:
+        for off in offsets:
+            pos = lo[axis] + float(off)
+            if not (lo[axis] - 1e-6 <= pos <= hi[axis] + 1e-6):
+                return [text_block(
+                    f"ERROR: offset {off} mm is outside the part along {axis_name} "
+                    f"(bbox {lo[axis]:.3f}..{hi[axis]:.3f} mm).")], True
+            requested.append((f"offset {float(off):.3f} mm", pos,
+                              f"offset {float(off):.3f} mm"))
+    else:
+        fractions = args.get("positions") or [0, 0.5, 1]
+        for f in fractions:
+            f = float(f)
+            if not (0.0 <= f <= 1.0):
+                return [text_block(f"ERROR: position fraction {f} is outside 0..1.")], True
+            pos = lo[axis] + f * span
+            note = ""
+            if f == 0.0:
+                pos += FACE_NUDGE_MM
+                note = f" (nudged +{FACE_NUDGE_MM} mm inside the face)"
+            elif f == 1.0:
+                pos -= FACE_NUDGE_MM
+                note = f" (nudged -{FACE_NUDGE_MM} mm inside the face)"
+            tag = {0.0: "bottom", 0.5: "midline", 1.0: "top"}.get(f, f"fraction {f}")
+            requested.append((tag, pos, f"{tag}{note}"))
+
+    sections = []
+    lines = []
+    for lab, pos, result_lab in requested:
+        loops = _section_loops(tris, axis, pos)
+        if not loops:
+            return [text_block(
+                f"ERROR: section at {axis_name} = {pos:.3f} mm produced no outline — "
+                "the plane misses the solid there, or the mesh is not watertight.")], True
+        npts = sum(len(loop) for loop, _c in loops)
+        nclosed = sum(1 for _l, c in loops if c)
+        sections.append({"label": lab, "pos_mm": pos, "loops": loops})
+        lines.append(f"- {result_lab}: {axis_name} = {pos:.3f} mm — {len(loops)} outline(s), "
+                     f"{nclosed} closed, {npts} points total")
+    svg = _sections_svg(label, axis_name, sections)
+    out_file = SECTIONS_DIR / f"{label}_sections_{axis_name}.svg"
+    out_file.write_text(svg)
+    u_name, v_name = SECTION_PLANES[axis]
+    header = [
+        f"Section outlines for '{label}' written to {out_file} ({out_file.stat().st_size} bytes).",
+        f"Source mesh: {stl} ({len(tris)} triangles, sectioned directly — outlines come "
+        "from the mesh, never from the modeling script).",
+        f"SVG units/scale: 1 SVG user unit = 1 mm; width/height are set in mm, so the "
+        "drawing is TRUE SCALE. All sections are overlaid in one coordinate frame for "
+        "direct shape comparison.",
+        f"Projection: sections are perpendicular to the {axis_name} axis; the drawing's "
+        f"horizontal axis is {u_name} (mm, increasing right) and its vertical axis is "
+        f"{v_name} (mm, increasing up).",
+        f"Part bounding box along {axis_name}: {lo[axis]:.3f}..{hi[axis]:.3f} mm.",
+        "Sections (bottom = fraction 0 at the bbox minimum, midline = 0.5, top = 1):",
+    ]
+    return [text_block("\n".join(header + lines))], False
 
 
 def _qemu_bin():
@@ -535,6 +827,53 @@ TOOLS = [
         },
     },
     {
+        "name": "section_svg",
+        "description": (
+            "Cut a part with section planes and write a true-scale SVG of the section "
+            "outlines. USE IT FOR: (1) comparing shapes directly — several sections are "
+            "overlaid in ONE SVG in a single coordinate frame, so a bottom/midline/top "
+            "family or two design variants can be diffed by eye; (2) generating blueprint "
+            "or drawing views from REAL geometry; (3) verifying that a modeled shape "
+            "matches a drawing (measure radii and thicknesses off the section outline "
+            "instead of trusting the script that made the part). The outlines are "
+            "sectioned from the actual exported mesh on the server — never derived from "
+            "the Sculta script's intent. HOUSE RULE: engineering drawings and blueprint "
+            "profiles are GENERATED FROM SECTIONS with this tool, never hand-drawn — a "
+            "hand-placed SVG arc shipped a wrong bend radius on 2026-12-13 while the "
+            "model itself was correct. INPUTS: `name` (a stored part; its STL is "
+            "exported first) or `stl_path` (an .stl already on the server, under the "
+            "service home). `axis` is the axis the section planes are perpendicular to: "
+            "'x' draws the (y,z) profile, 'y' draws (x,z), 'z' draws (x,y); in every "
+            "case the second listed axis points UP in the drawing. Positions are "
+            "fractions of the bounding box along `axis` — 0 = bottom (the bbox minimum "
+            "face), 0.5 = midline, 1 = top — given as `positions`, default [0, 0.5, 1]; "
+            "or give `offsets_mm`, absolute offsets in mm from the bbox minimum, which "
+            "overrides `positions`. A plane exactly on a face sections nothing, so "
+            "fractions 0 and 1 are cut 0.01 mm inside the face (stated in the result). "
+            "OUTPUT: the SVG path on swarm-core plus, per section, the plane position "
+            "in mm, the outline count, how many outlines are closed, and the total "
+            "outline point count. SVG SCALE: 1 user unit = 1 mm and width/height are "
+            "set in mm — the drawing is true-scale; coordinates in the file are mm "
+            "offsets inside the viewBox, with the part's own mm coordinates recoverable "
+            "from the legend positions and the projection note in the result."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string",
+                         "description": "Stored part name (see list_parts). Its STL is exported, then sectioned."},
+                "stl_path": {"type": "string",
+                             "description": "Absolute path of an .stl file on swarm-core (must be under the service home). Use instead of `name` to section a mesh that is not a stored part."},
+                "axis": {"type": "string", "enum": ["x", "y", "z"],
+                         "description": "Axis the section planes are perpendicular to. 'x' draws (y,z), 'y' draws (x,z), 'z' draws (x,y). Default 'x'."},
+                "positions": {"type": "array", "items": {"type": "number"},
+                              "description": "Section positions as fractions of the bounding box along `axis`: 0 = bottom, 0.5 = midline, 1 = top. Default [0, 0.5, 1]. Ignored when offsets_mm is given."},
+                "offsets_mm": {"type": "array", "items": {"type": "number"},
+                               "description": "Section positions as absolute offsets in mm from the bounding-box minimum along `axis`. Overrides `positions`."},
+            },
+        },
+    },
+    {
         "name": "slice_for_print",
         "description": (
             "Slice a stored part for David's Ender-3 S1 Pro (220x220x270 mm, 0.4 mm nozzle) "
@@ -600,6 +939,7 @@ TOOL_FUNCS = {
     "model_part": tool_model_part,
     "render_snapshot": tool_render_snapshot,
     "export_mesh": tool_export_mesh,
+    "section_svg": tool_section_svg,
     "slice_for_print": tool_slice_for_print,
     "list_parts": tool_list_parts,
     "get_docs": tool_get_docs,
@@ -669,7 +1009,7 @@ def handle_rpc(msg: dict):
             "protocolVersion": client_version,
             "capabilities": {"tools": {"listChanged": False},
                              "resources": {"listChanged": False}},
-            "serverInfo": {"name": "sculta-swarm", "version": "1.0.0"},
+            "serverInfo": {"name": "sculta-swarm", "version": "1.1.0"},
         })
     if method == "ping":
         return result({})

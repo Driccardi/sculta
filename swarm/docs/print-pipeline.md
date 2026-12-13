@@ -84,6 +84,32 @@ libstdc++/libgcc/libdw/libelf from noble amd64 packages and the full
 system-library closure the sandbox's native run resolves (GTK/pango/X11
 stack) — Orca links those even for headless CLI slicing.
 
+## Drawings and blueprints — generated from sections, never hand-drawn
+
+Any drawing of a part — a blueprint profile, a comparison figure, a
+dimensioned view — is generated from **mesh sections** with the
+`section_svg` tool, which cuts the exported STL at the requested
+positions (bottom / midline / top by default) and emits true-scale SVG
+outlines. Nobody hand-draws arcs, fillets, or profiles into a drawing
+by hand, and nobody derives a drawing from the modeling script's
+intent: the section comes from the mesh, so the drawing cannot diverge
+from the model.
+
+Why this is a hard rule: on 2026-12-13 the bent bracket's blueprint
+shipped with its side-profile bend drawn by two hand-placed SVG arc
+commands whose sweep flags were inverted. The drawing showed a concave
+scoop on the outer corner and a bulging inner fillet (the drawn arcs
+passed at radii ≈0.052 in / ≈0.089 in from the bend center); the STL
+itself was correct all along (inner R0.125 in, outer R0.215 in,
+concentric). David caught it from the drawing. The blueprint generator
+(`swarm/examples/bent-bracket-blueprint.py`) now builds its side
+profile from a mid-width mesh section and refuses to write output if
+the sectioned bend deviates from spec by more than 0.005 in.
+
+Working habit: when a drawing and a part disagree, section the part
+and measure the outline — the mesh is the primary source, the drawing
+is a derived view.
+
 ## What this pipeline does NOT do
 
 - It does not upload G-code to the printer or start prints. That is a
