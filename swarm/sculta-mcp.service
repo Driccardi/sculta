@@ -1,0 +1,18 @@
+[Unit]
+Description=Sculta swarm MCP server (3D modeling, rendering, slicing)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=swarm
+WorkingDirectory=/home/swarm/sculta-service/app
+Environment=SCULTA_HOME=/home/swarm/sculta-service
+Environment=SCULTA_BIND=100.98.186.125
+Environment=SCULTA_PORT=8765
+ExecStart=/usr/bin/python3 /home/swarm/sculta-service/app/server.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

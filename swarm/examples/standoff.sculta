@@ -1,0 +1,4 @@
+units("mm")
+post = cyl(5, 12)
+bore = cyl(1.6, 14)
+standoff = post | cut(bore)

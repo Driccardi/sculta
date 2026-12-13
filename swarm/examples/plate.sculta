@@ -1,0 +1,4 @@
+units("mm")
+plate = box(40, 20, 4)
+hole = cyl(1.6, 8)
+plate = plate | cut(hole, at=(-15,-5,0)) | cut(hole, at=(15,-5,0)) | cut(hole, at=(-15,5,0)) | cut(hole, at=(15,5,0))

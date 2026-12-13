@@ -1,0 +1,6 @@
+units("mm")
+base = box(60, 30, 4)
+wall = box(60, 4, 26) | move(0, -13, 11)
+bracket = base | add(wall)
+hole = cyl(1.6, 8)
+bracket = bracket | cut(hole, at=(-20,0,0)) | cut(hole, at=(20,0,0))
